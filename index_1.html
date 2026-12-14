@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tela Compartilhada</title>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: #0f1115; color: #e8e8ea;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 20px; border-bottom: 1px solid #23262d;
+  }
+  h1 { font-size: 20px; margin: 0; }
+  #status { font-size: 13px; padding: 4px 10px; border-radius: 99px; background: #2a2d35; }
+  #status.ok { background: #143d24; color: #7ee2a0; }
+  #status.erro { background: #4a1a1a; color: #ff9c9c; }
+  #painel { max-width: 760px; margin: 18px auto; padding: 0 20px; }
+  .linha { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  select {
+    padding: 9px 10px; border-radius: 8px; border: 1px solid #333844;
+    background: #181b21; color: inherit; font-size: 14px;
+  }
+  input {
+    flex: 1; min-width: 180px; padding: 10px 12px; border-radius: 8px;
+    border: 1px solid #333844; background: #181b21; color: inherit; font-size: 14px;
+  }
+  label { display: flex; gap: 8px; align-items: center; flex: 1; font-size: 14px; }
+  button {
+    padding: 10px 16px; border-radius: 8px; border: 1px solid #333844;
+    background: #22262e; color: inherit; font-size: 14px; cursor: pointer;
+  }
+  button:hover { background: #2c313b; }
+  button.principal { background: #3b5bdb; border-color: #3b5bdb; font-weight: 600; }
+  button.principal:hover { background: #4c6ef5; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .dica { font-size: 13px; color: #9aa0ab; margin: 0 0 14px; }
+  #amigos { font-size: 14px; color: #b8bdc7; }
+  #aviso { display: none; background: #4a3a12; color: #ffd27a; padding: 10px 12px; border-radius: 8px; font-size: 14px; }
+  #telas {
+    display: grid; gap: 14px; padding: 0 20px 30px;
+    grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  }
+  .tela { background: #000; border-radius: 10px; overflow: hidden; border: 1px solid #23262d; }
+  .tela video { width: 100%; aspect-ratio: 16 / 9; display: block; object-fit: contain; background: #000; }
+  .barra {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 8px 10px; background: #16181d; font-size: 14px;
+  }
+  .barra .botoes { display: flex; gap: 6px; }
+  .barra button { padding: 6px 10px; font-size: 13px; }
+  @media (max-width: 500px) { #telas { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>📺 Tela Compartilhada</h1>
+  <span id="status">Conectando…</span>
+</header>
+
+<section id="painel">
+  <div class="linha">
+    <label>Seu nome: <input id="nome" maxlength="20" placeholder="Como os amigos vão te ver"></label>
+  </div>
+  <div class="linha">
+    <input id="link" readonly value="Gerando seu link…">
+    <button id="copiar">Copiar link</button>
+  </div>
+  <p class="dica">Mande esse link para os amigos. Quem abrir entra na sala e vê quem estiver transmitindo.</p>
+  <div class="linha">
+    <label style="flex:0 1 auto">Qualidade:
+      <select id="qualidade">
+        <option value="1080-60">Full HD · 60 FPS (precisa de upload bom)</option>
+        <option value="1080-30">Full HD · 30 FPS</option>
+        <option value="720-60" selected>HD · 60 FPS (equilibrado)</option>
+        <option value="720-30">HD · 30 FPS (internet fraca)</option>
+      </select>
+    </label>
+  </div>
+  <div class="linha">
+    <button id="transmitir" class="principal">🖥️ Transmitir minha tela</button>
+    <button id="parar" hidden>⏹ Parar de transmitir</button>
+  </div>
+  <p id="aviso"></p>
+  <p id="amigos">Ninguém conectado ainda.</p>
+</section>
+
+<main id="telas"></main>
+
+<script>
+  const PREFIXO = 'telacomp-';
+  const params = new URLSearchParams(location.search);
+  const salaDoAmigo = params.get('sala');
+  const meuCodigo = Math.random().toString(36).slice(2, 8);
+
+  const amigos = new Map();          // id -> { conn, nome, chamada }
+  const chamadasRecebidas = new Map(); // id -> chamada que está mostrando a tela dele
+  let minhaTela = null;
+
+  const $ = (id) => document.getElementById(id);
+  const statusEl = $('status');
+
+  // ---------- Nome ----------
+  function lerNomeSalvo() { try { return localStorage.getItem('nome') || ''; } catch { return ''; } }
+  function salvarNome(n) { try { localStorage.setItem('nome', n); } catch {} }
+  $('nome').value = lerNomeSalvo();
+  const meuNome = () => $('nome').value.trim() || 'Amigo';
+  $('nome').addEventListener('change', () => {
+    salvarNome($('nome').value.trim());
+    enviarParaTodos({ tipo: 'nome', nome: meuNome() });
+    atualizarRotulo('eu');
+  });
+
+  // ---------- Avisos ----------
+  function aviso(texto) {
+    $('aviso').textContent = texto;
+    $('aviso').style.display = texto ? 'block' : 'none';
+  }
+  function status(texto, classe) {
+    statusEl.textContent = texto;
+    statusEl.className = classe || '';
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    $('transmitir').disabled = true;
+    $('transmitir').textContent = 'Este navegador só pode assistir';
+  }
+
+  // ---------- Conexão ----------
+  const peer = new Peer(PREFIXO + meuCodigo);
+
+  peer.on('open', () => {
+    status('Online', 'ok');
+    $('link').value = location.origin + location.pathname + '?sala=' + meuCodigo;
+    if (salaDoAmigo && salaDoAmigo !== meuCodigo) conectar(PREFIXO + salaDoAmigo);
+  });
+
+  peer.on('connection', (conn) => prepararConexao(conn));
+
+  peer.on('call', (chamada) => {
+    chamada.answer(); // só recebemos a tela do amigo
+    chamadasRecebidas.set(chamada.peer, chamada);
+    chamada.on('stream', (stream) => mostrarTela(chamada.peer, stream, false));
+    chamada.on('close', () => {
+      if (chamadasRecebidas.get(chamada.peer) === chamada) removerTela(chamada.peer);
+    });
+  });
+
+  peer.on('disconnected', () => {
+    status('Reconectando…');
+    setTimeout(() => { if (!peer.destroyed) peer.reconnect(); }, 1500);
+  });
+
+  peer.on('error', (err) => {
+    console.error(err);
+    if (err.type === 'peer-unavailable') {
+      aviso('Não encontrei quem mandou esse link. Talvez a pessoa tenha fechado a página: peça um link novo.');
+    } else if (err.type === 'network' || err.type === 'server-error') {
+      status('Sem conexão', 'erro');
+    }
+  });
+
+  function conectar(id) {
+    if (id === peer.id || amigos.has(id)) return;
+    prepararConexao(peer.connect(id, { reliable: true }));
+  }
+
+  function prepararConexao(conn) {
+    conn.on('open', () => {
+      amigos.set(conn.peer, { conn, nome: 'Amigo', chamada: null });
+      conn.send({
+        tipo: 'oi',
+        nome: meuNome(),
+        amigos: [...amigos.keys()].filter((i) => i !== conn.peer),
+      });
+      if (minhaTela) ligarPara(conn.peer);
+      atualizarLista();
+      aviso('');
+    });
+
+    conn.on('data', (msg) => {
+      const amigo = amigos.get(conn.peer);
+      if (!amigo || !msg) return;
+      if (msg.tipo === 'oi') {
+        amigo.nome = String(msg.nome || 'Amigo').slice(0, 20);
+        (msg.amigos || []).forEach(conectar); // conhece os outros da sala
+      }
+      if (msg.tipo === 'nome') amigo.nome = String(msg.nome || 'Amigo').slice(0, 20);
+      if (msg.tipo === 'parou') removerTela(conn.peer);
+      atualizarLista();
+      atualizarRotulo(conn.peer);
+    });
+
+    conn.on('close', () => {
+      if (amigos.get(conn.peer)?.conn !== conn) return;
+      amigos.delete(conn.peer);
+      removerTela(conn.peer);
+      atualizarLista();
+    });
+  }
+
+  function enviarParaTodos(msg) {
+    amigos.forEach((a) => { if (a.conn.open) a.conn.send(msg); });
+  }
+
+  // ---------- Transmitir ----------
+  // altura, FPS e taxa de bits (bits por segundo) para cada opção de qualidade
+  const QUALIDADES = {
+    '1080-60': { altura: 1080, fps: 60, bitrate: 8000000 },
+    '1080-30': { altura: 1080, fps: 30, bitrate: 5000000 },
+    '720-60':  { altura: 720,  fps: 60, bitrate: 5000000 },
+    '720-30':  { altura: 720,  fps: 30, bitrate: 2500000 },
+  };
+  const qualidadeAtual = () => QUALIDADES[$('qualidade').value];
+
+  async function iniciarTransmissao() {
+    const q = qualidadeAtual();
+    try {
+      minhaTela = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          frameRate: { ideal: q.fps, max: q.fps },
+          height: { ideal: q.altura, max: q.altura },
+          width: { ideal: Math.round(q.altura * 16 / 9), max: Math.round(q.altura * 16 / 9) },
+        },
+        audio: true,
+      });
+    } catch {
+      return; // a pessoa cancelou a escolha da tela
+    }
+    const video = minhaTela.getVideoTracks()[0];
+    if ('contentHint' in video) video.contentHint = 'motion'; // prioriza fluidez (bom para jogos)
+    $('qualidade').disabled = true;
+    video.addEventListener('ended', pararTransmissao);   // botão "parar" do próprio navegador
+
+    mostrarTela('eu', minhaTela, true);
+    amigos.forEach((_, id) => ligarPara(id));
+    $('transmitir').hidden = true;
+    $('parar').hidden = false;
+  }
+
+  function ligarPara(id) {
+    const amigo = amigos.get(id);
+    if (!amigo || !minhaTela) return;
+    if (amigo.chamada) amigo.chamada.close();
+    const chamada = peer.call(id, minhaTela);
+    amigo.chamada = chamada;
+    melhorarQualidade(chamada);
+  }
+
+  function melhorarQualidade(chamada) {
+    const pc = chamada.peerConnection;
+    if (!pc) return;
+    pc.addEventListener('connectionstatechange', () => {
+      if (pc.connectionState !== 'connected') return;
+      pc.getSenders().forEach((sender) => {
+        if (!sender.track || sender.track.kind !== 'video') return;
+        const p = sender.getParameters();
+        if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+        const q = qualidadeAtual();
+        p.encodings[0].maxBitrate = q.bitrate;
+        p.encodings[0].maxFramerate = q.fps;
+        // se a internet apertar, baixa a resolução antes de baixar o FPS
+        p.degradationPreference = 'maintain-framerate';
+        sender.setParameters(p).catch(() => {
+          delete p.degradationPreference;
+          sender.setParameters(p).catch(() => {});
+        });
+      });
+    });
+  }
+
+  function pararTransmissao() {
+    if (!minhaTela) return;
+    minhaTela.getTracks().forEach((t) => t.stop());
+    minhaTela = null;
+    amigos.forEach((a) => {
+      if (a.chamada) a.chamada.close();
+      a.chamada = null;
+    });
+    enviarParaTodos({ tipo: 'parou' });
+    removerTela('eu');
+    $('qualidade').disabled = false;
+    $('transmitir').hidden = false;
+    $('parar').hidden = true;
+  }
+
+  $('transmitir').addEventListener('click', iniciarTransmissao);
+  $('parar').addEventListener('click', pararTransmissao);
+
+  // ---------- Telas na página ----------
+  function nomeDe(id) {
+    if (id === 'eu') return meuNome() + ' (você)';
+    return amigos.get(id)?.nome || 'Amigo';
+  }
+
+  function mostrarTela(id, stream, souEu) {
+    removerTela(id, true);
+    const caixa = document.createElement('div');
+    caixa.className = 'tela';
+    caixa.id = 'tela-' + id;
+
+    const video = document.createElement('video');
+    video.autoplay = true;
+    video.playsInline = true;
+    video.muted = true; // começa mudo para o navegador deixar tocar sozinho
+    video.srcObject = stream;
+    video.addEventListener('dblclick', () => telaCheia(video));
+
+    const barra = document.createElement('div');
+    barra.className = 'barra';
+    const rotulo = document.createElement('span');
+    rotulo.className = 'rotulo';
+    rotulo.textContent = '🟢 ' + nomeDe(id);
+    const botoes = document.createElement('div');
+    botoes.className = 'botoes';
+
+    if (!souEu && stream.getAudioTracks().length) {
+      const som = document.createElement('button');
+      som.textContent = '🔇 Ativar som';
+      som.addEventListener('click', () => {
+        video.muted = !video.muted;
+        som.textContent = video.muted ? '🔇 Ativar som' : '🔊 Som ligado';
+      });
+      botoes.appendChild(som);
+    }
+    const cheia = document.createElement('button');
+    cheia.textContent = '⛶ Tela cheia';
+    cheia.addEventListener('click', () => telaCheia(video));
+    botoes.appendChild(cheia);
+
+    barra.append(rotulo, botoes);
+    caixa.append(video, barra);
+    if (souEu) $('telas').prepend(caixa); else $('telas').appendChild(caixa);
+    video.play().catch(() => {});
+  }
+
+  function removerTela(id, semLimparChamada) {
+    const caixa = $('tela-' + id);
+    if (caixa) caixa.remove();
+    if (!semLimparChamada) chamadasRecebidas.delete(id);
+  }
+
+  function atualizarRotulo(id) {
+    const r = document.querySelector('#tela-' + CSS.escape(id) + ' .rotulo');
+    if (r) r.textContent = '🟢 ' + nomeDe(id);
+  }
+
+  function telaCheia(video) {
+    if (video.requestFullscreen) video.requestFullscreen();
+    else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+  }
+
+  function atualizarLista() {
+    const nomes = [...amigos.values()].map((a) => a.nome);
+    $('amigos').textContent = nomes.length
+      ? '👥 Na sala com você: ' + nomes.join(', ')
+      : 'Ninguém conectado ainda.';
+  }
+
+  // ---------- Copiar link ----------
+  $('copiar').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('link').value);
+    } catch {
+      $('link').select();
+      document.execCommand('copy');
+    }
+    $('copiar').textContent = 'Copiado! ✔';
+    setTimeout(() => ($('copiar').textContent = 'Copiar link'), 1500);
+  });
+
+  window.addEventListener('beforeunload', () => {
+    enviarParaTodos({ tipo: 'parou' });
+    peer.destroy();
+  });
+</script>
+</body>
+</html>
