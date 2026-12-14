@@ -71,7 +71,7 @@
     <input id="link" readonly value="Gerando seu link…">
     <button id="copiar">Copiar link</button>
   </div>
-  <p class="dica">Mande esse link para os amigos. Quem abrir entra na sala e vê quem estiver transmitindo.</p>
+  <p class="dica">Esse link é fixo: mande uma vez (dá pra fixar no Discord). Quem abrir entra na sala e vê quem estiver transmitindo.</p>
   <div class="linha">
     <label style="flex:0 1 auto">Qualidade:
       <select id="qualidade">
@@ -93,10 +93,13 @@
 <main id="telas"></main>
 
 <script>
-  const PREFIXO = 'telacomp-';
+  // ---------- Sala fixa ----------
+  // O link é sempre o mesmo: o endereço da página. Opcional: ?sala=outronome cria uma sala separada.
   const params = new URLSearchParams(location.search);
-  const salaDoAmigo = params.get('sala');
-  const meuCodigo = Math.random().toString(36).slice(2, 8);
+  const SALA = (params.get('sala') || 'principal').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 30) || 'principal';
+  const BASE = 'tc-' + (location.hostname || 'local').toLowerCase().replace(/[^a-z0-9]/g, '') + '-';
+  const ID_SALA = BASE + 'sala-' + SALA; // "portaria" da sala: quem estiver com ela apresenta os outros
+  const aleatorio = () => Math.random().toString(36).slice(2, 12);
 
   const amigos = new Map();          // id -> { conn, nome, chamada }
   const chamadasRecebidas = new Map(); // id -> chamada que está mostrando a tela dele
@@ -132,13 +135,63 @@
   }
 
   // ---------- Conexão ----------
-  const peer = new Peer(PREFIXO + meuCodigo);
+  const peer = new Peer(BASE + 'u-' + aleatorio());
+  let portaria = null;        // Peer extra, só existe se EU estou cuidando da portaria
+  const membros = new Set();  // quem passou pela minha portaria
+  let lobby = null;           // minha conexão com a portaria de outra pessoa
+
+  $('link').value = location.origin + location.pathname + (SALA === 'principal' ? '' : '?sala=' + SALA);
 
   peer.on('open', () => {
     status('Online', 'ok');
-    $('link').value = location.origin + location.pathname + '?sala=' + meuCodigo;
-    if (salaDoAmigo && salaDoAmigo !== meuCodigo) conectar(PREFIXO + salaDoAmigo);
+    entrarNaSala();
   });
+
+  // Tenta falar com a portaria. Se ninguém estiver nela, eu assumo.
+  function entrarNaSala() {
+    if (portaria || peer.destroyed || !peer.open || lobby) return;
+    const esta = peer.connect(ID_SALA, { reliable: true });
+    lobby = esta;
+    const limite = setTimeout(() => {
+      if (lobby === esta && !esta.open) { lobby = null; esta.close(); virarPortaria(); }
+    }, 6000);
+    esta.on('open', () => clearTimeout(limite));
+    esta.on('data', (msg) => {
+      if (msg && msg.tipo === 'lista') (msg.ids || []).forEach(conectar);
+    });
+    esta.on('close', () => {
+      clearTimeout(limite);
+      if (lobby === esta) { lobby = null; agendarEntrada(); } // a portaria saiu: alguém assume
+    });
+  }
+
+  function agendarEntrada() {
+    setTimeout(entrarNaSala, 500 + Math.random() * 1500);
+  }
+
+  function virarPortaria() {
+    if (portaria || peer.destroyed) return;
+    const p = new Peer(ID_SALA);
+    portaria = p;
+    p.on('connection', (conn) => {
+      conn.on('open', () => {
+        conn.send({ tipo: 'lista', ids: [peer.id, ...membros] });
+        membros.add(conn.peer);
+      });
+      conn.on('close', () => membros.delete(conn.peer));
+    });
+    p.on('error', (err) => {
+      if (err.type === 'unavailable-id') { // outra pessoa assumiu primeiro
+        p.destroy();
+        if (portaria === p) portaria = null;
+        membros.clear();
+        agendarEntrada();
+      }
+    });
+    p.on('disconnected', () => {
+      setTimeout(() => { if (!p.destroyed) p.reconnect(); }, 1500);
+    });
+  }
 
   peer.on('connection', (conn) => prepararConexao(conn));
 
@@ -159,7 +212,11 @@
   peer.on('error', (err) => {
     console.error(err);
     if (err.type === 'peer-unavailable') {
-      aviso('Não encontrei quem mandou esse link. Talvez a pessoa tenha fechado a página: peça um link novo.');
+      // portaria vazia: assumo eu. Se for um amigo que saiu, só ignoro.
+      if (String(err.message).includes(ID_SALA) && lobby && !lobby.open) {
+        const l = lobby; lobby = null; l.close();
+        virarPortaria();
+      }
     } else if (err.type === 'network' || err.type === 'server-error') {
       status('Sem conexão', 'erro');
     }
@@ -376,6 +433,7 @@
 
   window.addEventListener('beforeunload', () => {
     enviarParaTodos({ tipo: 'parou' });
+    if (portaria) portaria.destroy();
     peer.destroy();
   });
 </script>
